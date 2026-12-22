@@ -64,6 +64,7 @@ final class GPUIMirrorResources {
     private var ready: [(Entry, GPUIImageUpload)] = []
     private var levels: [ObjectIdentifier: (CGImage, Float)] = [:]
     private var newPaths: [(GPUIResource, [GPUIPathCommand])] = []
+    private var convertingCount = 0
 
     var imageCount: Int { images.count }
     var pathCount: Int { paths.count }
@@ -82,6 +83,7 @@ final class GPUIMirrorResources {
         conversions.removeAll()
         ready.removeAll()
         newPaths.removeAll()
+        convertingCount = 0
     }
 
     func beginFrame() { frame += 1 }
@@ -229,11 +231,67 @@ final class GPUIMirrorResources {
                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     }
 
+    private static func isReadyRGBA(_ image: CGImage) -> Bool {
+        guard !image.isMask, image.bitsPerComponent == 8, image.bitsPerPixel == 32, image.alphaInfo == .premultipliedLast else { return false }
+        let order = image.bitmapInfo.intersection(.byteOrderMask)
+        guard order == .byteOrderDefault || order == .byteOrder32Big else { return false }
+        return image.colorSpace?.name == CGColorSpace.sRGB
+    }
+
+    private static func isReadyBGRA(_ image: CGImage) -> Bool {
+        guard !image.isMask, image.bitsPerComponent == 8, image.bitsPerPixel == 32, image.alphaInfo == .premultipliedFirst else { return false }
+        guard image.bitmapInfo.intersection(.byteOrderMask) == .byteOrder32Little else { return false }
+        return image.colorSpace?.name == CGColorSpace.sRGB
+    }
+
+    private static func convertBGRA(_ data: Data, width: Int, height: Int, sourceBytesPerRow: Int) -> Data {
+        let rowBytes = width * 4
+        let total = rowBytes * height
+        if sourceBytesPerRow == rowBytes {
+            var pixels = [UInt8](data.prefix(total))
+            var index = 0
+            while index < total {
+                let blue = pixels[index]
+                pixels[index] = pixels[index + 2]
+                pixels[index + 2] = blue
+                index += 4
+            }
+            return Data(pixels)
+        }
+        var rgba = [UInt8](repeating: 0, count: total)
+        let src = [UInt8](data.prefix(sourceBytesPerRow * height))
+        for y in 0 ..< height {
+            let srcStart = y * sourceBytesPerRow
+            let dstStart = y * rowBytes
+            var x = 0
+            while x < rowBytes {
+                rgba[dstStart + x] = src[srcStart + x + 2]
+                rgba[dstStart + x + 1] = src[srcStart + x + 1]
+                rgba[dstStart + x + 2] = src[srcStart + x]
+                rgba[dstStart + x + 3] = src[srcStart + x + 3]
+                x += 4
+            }
+        }
+        return Data(rgba)
+    }
+
     private static func convert(_ image: CGImage, resource: GPUIResource) -> GPUIImageUpload? {
         let scale = min(1, CGFloat(maximumSide) / CGFloat(max(image.width, image.height)),
                         (CGFloat(maximumPixels) / (CGFloat(image.width) * CGFloat(image.height))).squareRoot())
         let width = max(1, Int(CGFloat(image.width) * scale))
         let height = max(1, Int(CGFloat(image.height) * scale))
+        let readyRGBA = width == image.width && height == image.height && isReadyRGBA(image)
+        let readyBGRA = !readyRGBA && width == image.width && height == image.height && isReadyBGRA(image)
+        if readyRGBA || readyBGRA,
+           let data = image.dataProvider?.data as Data?, image.bytesPerRow >= width * 4, data.count >= image.bytesPerRow * height {
+            let total = image.bytesPerRow * height
+            if readyRGBA {
+                let rgba = data.count == total ? data : data.prefix(total)
+                return GPUIImageUpload(resource: resource, width: width, height: height, bytesPerRow: image.bytesPerRow, rgba: rgba)
+            }
+            let rgba = convertBGRA(data, width: width, height: height, sourceBytesPerRow: image.bytesPerRow)
+            return GPUIImageUpload(resource: resource, width: width, height: height, bytesPerRow: width * 4, rgba: rgba)
+        }
         guard let context = context(width, height) else { return nil }
         context.interpolationQuality = scale < 1 ? .high : .none
         context.setBlendMode(.copy)
@@ -249,12 +307,14 @@ final class GPUIMirrorResources {
             return
         }
         entry.converting = true
+        convertingCount += 1
         let epoch = epoch
         Self.queue.async { [weak self] in
             conversion.run()
             DispatchQueue.main.async {
                 guard let self, self.epoch == epoch else { return }
                 entry.converting = false
+                self.convertingCount = max(0, self.convertingCount - 1)
                 guard self.images[.object(ObjectIdentifier(image))] === entry else { return }
                 if let upload = conversion.upload { self.ready.append((entry, upload)) }
             }
@@ -300,7 +360,7 @@ final class GPUIMirrorResources {
             paths[key] = nil
             sink.release(path: entry.resource)
         }
-        hasPendingWork = waiting || images.values.contains { $0.converting }
+        hasPendingWork = waiting || convertingCount > 0
     }
 }
 #endif
